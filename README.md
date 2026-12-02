@@ -25,7 +25,7 @@ and replay-based validation.
   Confluent Cloud Kafka   trades.raw (3 partitions)
                   │
                   ▼   PyFlink job: event time, watermarks, 1-min windows
-  Confluent Cloud Kafka   metrics.trade_count_1m
+  Confluent Cloud Kafka   metrics.trade_count_1m, metrics.data_quality
                   │
                   ▼   (planned) BigQuery sink, anomaly detectors, alerts
 ```
@@ -51,7 +51,9 @@ The point of the project is correctness under failure, not volume.
   generates watermarks after the Kafka source when the timestamp logic is
   Python, not per partition. Replaying a day at parallelism 1 dropped
   195,309 of 242,962 trades as "late": the watermark followed the partition
-  read first. Running one source subtask per partition fixes it (0 late).
+  read first. Running one source subtask per partition fixes it (0 late),
+  and the job now refuses to start if parallelism differs from the partition
+  count.
   Found by reading the PyFlink source, confirmed by experiment.
   ([flink-design §4.4, §5](docs/flink-design.md))
 - **Checkpoint restore, tested on a real failure.** The live job ran on a
@@ -88,7 +90,7 @@ The point of the project is correctness under failure, not volume.
 | REST backfill for historical windows | ✅ Shipped |
 | Container image + GKE deployment via Terraform, scale to zero | ✅ Shipped |
 | Flink job 1: per-symbol trade counts in 1-minute event-time windows | ✅ Shipped, validated by replay and a full live session |
-| Per-window data-quality counts (malformed, late, extended-hours) | 🟡 In progress |
+| Data-quality output: extended-hours count per window, one record per late or malformed trade | ✅ Shipped |
 | Flink on GKE (checkpoints in GCS, Workload Identity) | ⏳ Planned |
 | VWAP and feed-gap jobs, BigQuery sink, anomaly detectors + alerts | ⏳ Planned |
 | Prometheus metrics + Grafana dashboards | ⏳ Planned |

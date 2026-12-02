@@ -21,13 +21,13 @@
 - Count trades per symbol in 1-minute tumbling event-time windows
 - Write each window's count to a new topic `metrics.trade_count_1m`
 - Route late trades to a side output and count them
+- Data-quality output (added Dec 1): extended-hours `T` count per window, and one record per late or malformed trade (§4.10)
 - Run locally (embedded mini-cluster on the Mac) against both live data and a replay of a past day
 - Check correctness by replaying a recorded day and comparing with a plain Python count of the same data
 
 ### Out of scope (picked up later)
 - Running on GKE: Flink Kubernetes operator, GCS checkpoints, Workload Identity, bigger node (Thanksgiving week)
 - Exactly-once output via a transactional sink (§4.8)
-- Per-window data-quality counts: invalid, late and extended-hours `T` (Fri Nov 20, extends this job)
 - VWAP, feed-gap detection, anomaly detectors, BigQuery sink (December)
 - Schema Registry / schema validation (December)
 
@@ -102,13 +102,13 @@ KafkaSource(trades.raw)                                    # parallelism 3: one 
 
 ### 4.5 Window and aggregation
 
-**What:** 1-minute tumbling event-time windows, aligned to the minute (UTC), keyed by `symbol`. Counting is incremental: an `AggregateFunction` keeps one number per symbol per open window, and a small window function attaches `window_start`/`window_end` when it fires. A minute with no trades for a symbol emits nothing: no row, not a zero. Job 1 counts every trade, including extended-hours `T` trades. Splitting by condition is Friday's work.
+**What:** 1-minute tumbling event-time windows, aligned to the minute (UTC), keyed by `symbol`. Counting is incremental: an `AggregateFunction` keeps one number per symbol per open window, and a small window function attaches `window_start`/`window_end` when it fires. A minute with no trades for a symbol emits nothing: no row, not a zero. `trade_count` counts every valid, on-time trade in the window, whatever its conditions (so extended-hours `T` trades are included; late and malformed trades never are); since Dec 1 the same window also reports how many of them were `T` (§4.10).
 
 **Why:** *(Incremental counting keeps the load very low on memory)*
 
 ### 4.6 Late data
 
-**What:** `allowed_lateness = 0`, with late trades sent to a side output. Job 1 logs the late count per window; Friday turns it into a data-quality metric. No window is re-emitted for late data.
+**What:** `allowed_lateness = 0`, with late trades sent to a side output. Since Dec 1 each late trade is written to `metrics.data_quality` (§4.10). No window is re-emitted for late data.
 
 **Why:** *(Late data sent to a side output to check for data quality and make further design decisions on how to handle late data)*
 
@@ -138,7 +138,34 @@ Kafka sink with **at-least-once** delivery. After a crash, windows emitted after
 
 **What:** Confluent bootstrap server and API key/secret are read from environment variables (the gitignored `.env`) and passed to the Kafka source and sink as SASL_SSL / PLAIN properties. They are never written into code or committed config. Parallelism 3, one per `trades.raw` partition, for watermark correctness (§4.4), not for throughput: about 15 trades a second would fit in one subtask. One subtask (reading p2) is always idle.
 
+Since Dec 1 the job checks this at startup: it reads the partition count of `trades.raw` and refuses to run (exit 2, before Flink starts) unless `--parallelism` equals it. The check runs once, so a partition added while the job is running is not caught until the next start.
+
 **Why:** *(Secrets are never stored in the codebase so they dont accidentally get committed. For safety purposes they are injected at run time, just like they would be in GKE)*
+
+### 4.10 Data-quality output
+
+**What:** Two additions, both in job 1, because lateness is defined by this job's own watermark and malformed records are found by its own parse step. A separate job would have a different watermark and could not say what job 1 dropped.
+
+1. **Extended-hours trades.** Parsing keeps the trade's `conditions`; a trade is extended-hours when they include `T`. The window counter keeps two numbers, and the output record gets a new field (`trade_count` is unchanged: every valid, on-time trade, `T` included):
+
+```json
+{"symbol": "AAPL", "window_start": "...", "window_end": "...", "trade_count": 412, "extended_hours": 0}
+```
+
+   A missing or `null` `conditions` counts as no conditions; any other non-list value makes the record malformed.
+
+2. **Late and malformed trades** go to a new topic `metrics.data_quality` (1 partition, 1 week retention), **one record per bad trade**, not a count. A late trade arrives after its window was already written, so it cannot be added to that record; and bad trades are rare (0 in a normal day), so one record each is cheap and exact. Counts per minute are a `GROUP BY` downstream (BigQuery). One schema for both kinds:
+
+```json
+{"kind": "late", "symbol": "AAPL", "time": "2026-12-01T15:40:12.345Z", "window_start": "2026-12-01T15:40:00Z", "raw": null}
+{"kind": "malformed", "symbol": null, "time": "2026-12-01T15:40:13.001Z", "window_start": "2026-12-01T15:40:00Z", "raw": "<first 500 chars>"}
+```
+
+   For a late trade `time` is its event time; a malformed record may have no usable timestamp, so its `time` is the Kafka record timestamp (when the producer sent it). Same at-least-once sink as §4.8: after a restore, records can repeat.
+
+Together these make the reconciliation possible: for any period, trades in `trades.raw` = Σ `trade_count` + late + malformed.
+
+**Why:** *(The parallelism bug showed that late trades were the sign showcasing data loss. Having a count and trail of which ones makes debugging easier as well as useful for downstream users who care about these late arrived data. Just printing this is not enough. The T trades are counted separately so the downstream users can decide based on volume if after hours data matters to them. Maintaining these counts allow us to reconcile counts across systems: Trades in = Counted trades + late trades + Malformed)*
 
 ---
 
@@ -156,7 +183,7 @@ Kafka sink with **at-least-once** delivery. After a crash, windows emitted after
 
 - Exactly-once sink (Kafka transactions + `read_committed` consumers)
 - Flink on GKE: Kubernetes operator, GCS checkpoints, Workload Identity, node upgrade
-- Data-quality counts per window: malformed, late, extended-hours `T`, duplicate `trade_id`
+- Duplicate `trade_id` detection (dedup for backfill overlapping a live day)
 - More jobs: VWAP, feed-gap detection
 - Schema Registry for `trades.raw` and the metrics topics
 
@@ -167,7 +194,7 @@ Kafka sink with **at-least-once** delivery. After a crash, windows emitted after
 - **Separate Confluent service account for Flink?** The job could reuse the producer's key or get its own least-privilege account (read `trades.raw`, write `metrics.*`, its consumer group). Decide before running on GKE.
 - **Partition skew:** `trades.raw` partition 2 is empty and hot keys shift daily. Idleness handles the watermark; whether to fix the producer's partitioning is still open.
 - **Out-of-orderness bound:** set from the Nov 17 measurement (max 51 ms). Re-measure if the feed or symbol list changes.
-- **Guarding parallelism:** a silent 80% loss is possible if parallelism ever differs from the partition count (§5 item 4). Consider failing the job at startup when they differ, and alerting on any late count during replays.
+- **Guarding parallelism:** a silent 80% loss is possible if parallelism ever differs from the partition count (§5 item 4). Done Dec 1: the job fails at startup when they differ (§4.9). Still open: a partition added while the job runs, and alerting on any late count (§4.10 makes it queryable).
 
 ---
 

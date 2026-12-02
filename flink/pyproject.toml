@@ -6,6 +6,7 @@ description = "Flink jobs for tickstore (PyFlink). See docs/flink-design.md"
 requires-python = "==3.12.*"
 dependencies = [
     "apache-flink==2.2.1",
+    "confluent-kafka>=2.16.1",
     "python-dotenv>=1.0",
 ]
 
